@@ -1,4 +1,6 @@
-# sim-throughput-benchmark
+# sim-dt-pareto
+
+> **Why I built this**: Coming from multiphysics FEM into legged and manipulation simulation, quoting raw `steps/s` without step size `dt` or integration error makes comparisons meaningless. This repo plots wall-clock throughput right next to semi-implicit Euler error against a fine-step reference.
 
 **同一任务，不同引擎：多少 env-steps/s，以及在给定精度下最快能跑多快。**
 *How many env-steps per second does each simulator deliver — and at what accuracy?*
@@ -109,4 +111,5 @@ MIT
 
 ## 相关 / Related
 
-- [robot-sim-benchmarks](https://github.com/cccjj55/robot-sim-benchmarks) — published throughput and training-time claims from other projects, with hardware, version and an evidence label.本文的数字也在那张表里（`MEASURED` 行）。
+- [sim-claims-ledger](https://github.com/cccjj55/sim-claims-ledger) — published throughput and training-time claims from other projects, with hardware, version and an evidence label. 本文的数字也在那张表里（`MEASURED` 行）。
+- [mujoco-omp-rollout](https://github.com/cccjj55/mujoco-omp-rollout) — isolates the CPU dispatch overhead (`Python loop / threads / Pool / C++ OpenMP`) behind MuJoCo's `212k` ceiling above.
