@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import csv
 import sys
+import statistics
 import time
 from pathlib import Path
 
@@ -37,57 +38,89 @@ DT_REF = 1e-4
 DT_SWEEP = (0.001, 0.002, 0.005, 0.01)
 
 
-def rollout(mj, model, duration: float, sample_dt: float) -> tuple[np.ndarray, int]:
-    """Integrate for `duration` seconds, sampling state every sample_dt."""
+def count_ticks(duration: float, tick: float) -> int:
+    if not (0 < tick <= duration < float("inf")):
+        raise ValueError("require finite duration >= tick > 0")
+    n = round(duration / tick)
+    if not np.isclose(n * tick, duration, rtol=1e-12, atol=0):
+        raise ValueError(f"{duration} must be an integer multiple of {tick}")
+    return n
+
+
+def rollout(mj, model, duration: float, sample_dt: float):
+    """Include t=0 and t=duration. Observe actual simulator times, never interpolate."""
+    dt = model.opt.timestep
+    intervals = count_ticks(duration, sample_dt)
+    stride = count_ticks(sample_dt, dt)
     data = mj.MjData(model)
-    steps = int(round(duration / model.opt.timestep))
-    out = []
-    next_sample = 0.0
+    steps = intervals * stride
+    times = np.empty(intervals + 1)
+    out = np.empty((intervals + 1, 4))
+
+    def record(j):
+        times[j] = data.time
+        out[j, :2], out[j, 2:] = data.qpos, data.qvel
+
+    record(0)
     for i in range(steps):
-        t = i * model.opt.timestep
+        t = i * dt
         data.ctrl[0] = 1.5 * np.sin(4.0 * t)          # deterministic, non-trivial input
         mj.mj_step(model, data)
-        if t + model.opt.timestep >= next_sample:
-            out.append(np.array([data.qpos[0], data.qpos[1], data.qvel[0], data.qvel[1]]))
-            next_sample += sample_dt
-    return np.asarray(out), steps
+        if (i + 1) % stride == 0:
+            record((i + 1) // stride)
+    return times, out, steps
+
+
+def measure(mj, model, args):
+    rollout(mj, model, args.duration, args.sample_dt)
+    timings = []
+    for _ in range(args.repeat):
+        start = time.perf_counter()
+        times, values, steps = rollout(mj, model, args.duration, args.sample_dt)
+        timings.append(time.perf_counter() - start)
+    np.testing.assert_allclose(times, np.arange(len(times)) * args.sample_dt,
+                               rtol=1e-10, atol=1e-12)
+    if not np.isfinite(values).all():
+        raise ValueError("rollout contains a non-finite state")
+    return times, values, steps, statistics.median(timings)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--duration', type=float, default=2.0)
     ap.add_argument('--sample-dt', type=float, default=0.01)
+    ap.add_argument('--repeat', type=int, default=7)
     ap.add_argument('--out', default='results/accuracy.csv')
     args = ap.parse_args()
+    if args.repeat < 1:
+        ap.error('--repeat must be positive')
 
     import mujoco
 
     model_ref = mujoco.MjModel.from_xml_string(CART_POLE_XML)
     model_ref.opt.timestep = DT_REF
 
-    t0 = time.perf_counter()
-    ref, ref_steps = rollout(mujoco, model_ref, args.duration, args.sample_dt)
-    ref_wall = time.perf_counter() - t0
+    times, ref, ref_steps, ref_wall = measure(mujoco, model_ref, args)
     print(f'reference: dt={DT_REF:g}, {ref_steps} steps, {ref_wall:.2f}s')
 
     rows = []
     for dt in DT_SWEEP:
         model = mujoco.MjModel.from_xml_string(CART_POLE_XML)
         model.opt.timestep = dt
-        t0 = time.perf_counter()
-        traj, steps = rollout(mujoco, model, args.duration, args.sample_dt)
-        wall = time.perf_counter() - t0
-
-        n = min(len(ref), len(traj))
-        diff = traj[:n] - ref[:n]
+        observed, traj, steps, wall = measure(mujoco, model, args)
+        np.testing.assert_allclose(observed, times, rtol=1e-10, atol=1e-12)
+        diff = traj - ref
         rmse = np.sqrt((diff ** 2).mean(axis=0))    # [slider(m), hinge(rad), v0, v1]
         rows.append({
             'dt': dt,
             'steps': steps,
-            'wall_s': round(wall, 4),
+            'wall_s': round(wall, 8),
             'steps_per_s': round(steps / wall) if wall else 0,
-            'rmse_slider_mm': round(float(rmse[0]) * 1e3, 3),
-            'rmse_hinge_rad': round(float(rmse[1]), 4),
+            'rmse_slider_mm': round(float(rmse[0]) * 1e3, 8),
+            'rmse_hinge_rad': round(float(rmse[1]), 8),
+            'samples': len(times), 'duration_s': args.duration, 'sample_dt': args.sample_dt,
+            'repeat': args.repeat, 'reference_dt': DT_REF, 'reference_s': round(ref_wall, 8),
+            'mujoco': mujoco.__version__,
             'speedup_vs_ref': round(ref_wall / wall, 1) if wall else 0,
         })
         print(f'dt={dt:g}: {rows[-1]["steps_per_s"]:>8,} steps/s  '

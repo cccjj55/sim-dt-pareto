@@ -1,76 +1,37 @@
-# sim-dt-pareto
+# 仿真步长怎么选？ · MuJoCo timestep study
 
-> **Why I built this**: Coming from multiphysics FEM into legged and manipulation simulation, quoting raw `steps/s` without step size `dt` or integration error makes comparisons meaningless. This repo plots wall-clock throughput right next to semi-implicit Euler error against a fine-step reference.
+给倒立摆控制器做批量回放。每条轨迹长 2 秒，允许滑块位置相对细步长参考解的均方根误差不超过 1 mm。在这四档步长里，**5 ms 最快达标**。每条轨迹用时 2.95 ms，位置误差 0.880 mm。改成 10 ms 虽然只用 1.78 ms，误差却增至 1.791 mm。
 
-**同一任务，不同引擎：多少 env-steps/s，以及在给定精度下最快能跑多快。**
-*How many env-steps per second does each simulator deliver — and at what accuracy?*
+![倒立摆步长扫描，曲线同时显示轨迹耗时、位置误差和一毫米阈值](docs/accuracy.png)
 
-两个只回答两个问题的脚本：
+[四档原始数据](results/accuracy.csv) · [时间对齐实现](bench/accuracy.py) · [回归测试](tests/test_grid.py) · [吞吐测试](bench/harness.py)
 
-| 脚本 | 回答的问题 | 输出 |
-| --- | --- | --- |
-| `bench/harness.py` | 每个引擎每秒能跑多少环境步？ | `env-steps/s` / `steps/s` / `spread` |
-| `bench/accuracy.py` | 时间步放大到多少，误差还能接受？ | `dt × steps/s × RMSE`（精度-速度前沿） |
+## 我修正了什么
 
-```
-bench/
-├── harness.py                 # 统一扫描（Backend.step(n) 一行契约）
-├── accuracy.py                # dt 扫描 + 相对参考解的 RMSE + Pareto 表
-└── backends/
-    ├── dummy.py               # ✅ 自测后端（Python 控制流开销下限）
-    ├── mujoco_cpu.py          # ✅ MuJoCo CPU 基线（内联 cart-pole，无外部资产）
-    ├── mjx.py                 # ⬜ MuJoCo MJX（JAX，GPU 批量）
-    ├── gazebo.py              # ⬜ Gazebo（ROS 2，CPU）
-    └── isaac_lab.py           # ⬜ Isaac Lab（PhysX 5，GPU）
-```
+原先先积分再存第一帧，10 ms 和 0.1 ms 两条轨迹起点就相差 9.9 ms。现在先记录初始状态，按整数步数采样，每 10 ms 核对一次模拟器时钟，直到 2.00 s。两个数组必须在 **201 个相同时刻**一一对应。采样间隔不能整除或状态出现非有限值时，脚本停止。
 
-## 快速开始
+| 步长 | 积分步数 | 滑块 RMSE | 转角 RMSE | 轨迹耗时中位数 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 ms | 2,000 | 0.161 mm | 0.00165 rad | 12.40 ms |
+| 2 ms | 1,000 | 0.339 mm | 0.00349 rad | 9.05 ms |
+| **5 ms** | **400** | **0.880 mm** | **0.00903 rad** | **2.95 ms** |
+| 10 ms | 200 | 1.791 mm | 0.01832 rad | 1.78 ms |
+
+Windows · i7-14650HX · Python 3.12 · MuJoCo 4.0.1 CPU · RK4。参考轨迹步长为 0.1 ms。每档预热一次，取 7 次耗时中位数，包括新建状态、Python 控制输入和记录开销，不含 XML 编译。每步开始时采样正弦控制量并保持到步末，因此误差包含输入离散化影响。1 mm 是本例设定的预算，换控制信号或任务需要重测。
+
+## 复现 / Reproduce
 
 ```bash
-pip install mujoco                       # 只有 CPU 基线需要它
-
-python bench/harness.py --backend mujoco_cpu --envs 8,32,64 --steps 200 --repeat 3
-python bench/accuracy.py --duration 1.0  # dt 1e-3..1e-2，参考解 dt=1e-4
+python -m pip install mujoco==4.0.1 numpy matplotlib
+python -m unittest discover -s tests
+python bench/accuracy.py --duration 2 --sample-dt 0.01 --repeat 7
+python bench/plot_accuracy.py
+python bench/harness.py --backend mujoco_cpu --envs 8,32,64 --steps 200 --repeat 3 --out results/cpu.csv
 ```
 
-输出（示例格式，数字取决于你的机器）：
+## 批处理吞吐 / Historical CPU benchmark
 
-```
-| backend    |   envs |  steps |   wall_s |   env-steps/s |   steps/s |  spread |
-| mujoco_cpu |      8 |    200 |    0.008 |       xxx,xxx |   xxx,x.x |    0.1% |
-| mujoco_cpu |     32 |    200 |    0.033 |       xxx,xxx |   xxx,x.x |    0.4% |
-```
-
-```
-| dt   | steps/s | RMSE slider (mm) | RMSE hinge (rad) | speedup vs ref |
-| 0.001| xxx,xxx |            0.xxx |           0.xxx x |           x.x× |
-| 0.01 |  xx,xxx |             x.xxx |           0.xxx x |          xx.x× |
-```
-
-## 指标口径（写论文/汇报都按这个）
-
-| 指标 | 定义 | 为什么需要它 |
-| --- | --- | --- |
-| `env_steps_per_s` | `envs × steps / wall_s` | 唯一能跨模型比较的吞吐口径 |
-| `steps_per_s` | `steps / wall_s` | 暴露单步调度开销 |
-| `spread_pct` | `(median − best) / best` | **>20% 不算测量，算命**（热降频/其他进程） |
-| `RMSE (mm)` | 相对 `dt=1e-4` 参考解的状态误差 | 精度必须对着参考解，不是对着自己 |
-| `speedup_vs_ref` | 参考解耗时 / 本次耗时 | 精度-速度权衡的斜率 |
-
-## 精度-速度前沿（要填的表）
-
-题目不是"跑得快不快"，而是**"误差 1 mm 以内最快能跑多快"**。
-
-| dt | steps/s | RMSE slider (mm) | 满足 ≤1 mm | 备注 |
-| --- | --- | --- | --- | --- |
-| 0.001 | _待填_ | _待填_ | ✅/❌ | |
-| 0.002 | _待填_ | _待填_ | ✅/❌ | |
-| 0.005 | _待填_ | _待填_ | ✅/❌ | |
-| 0.01 | _待填_ | _待填_ | ✅/❌ | |
-
-## 实测 / Measured
-
-环境：RTX 5070 Ti Laptop 12 GB · WSL2 Ubuntu 24.04 · 24 核 · mujoco 4.0.1 · jax (CPU build)
+下面是仓库此前记录的独立吞吐实验，使用 2 ms 步长、恒定控制输入和不同批量。两个后端初始化分布有差异，不能用它比较积分精度。存档只有汇总图，默认的 `results/latest.csv` 是 dummy 后端的连通性样例。
 
 ![throughput](docs/throughput.svg)
 
@@ -83,33 +44,10 @@ python bench/accuracy.py --duration 1.0  # dt 1e-3..1e-2，参考解 dt=1e-4
 | mjx (cpu) | 32 | 449,696 | 14,053 | 1.9% |
 | mjx (cpu) | 64 | **522,129** | 8,158 | 2.1% |
 
-两个读数值得说：
+MuJoCo 的 Python 循环在 64 个环境下约为 21 万环境步/秒，MJX 通过 JAX 批处理约为 52 万环境步/秒。两者均在 WSL2 的 CPU 上运行。图中吞吐量与上面单轨迹的 wall time 对应不同工作负载。
 
-1. **`mujoco_cpu` 的吞吐跟 env 数几乎无关**（209k → 212k）：它是 Python 循环逐个环境步进，加环境只是加循环次数，不会变快。
-2. **`mjx` 在 CPU 上反而更快，而且 env 越多差距越大**（1.5× → 2.5×）：一次 batched 调用摊掉了大部分派发开销。
-   所以"上 GPU 才快"是个未经检验的假设——先把 CPU 基线测出来，才知道 GPU 那几十倍里有多少是真算力。
-
-> GPU（`--device cuda`）的数字待补：本机 jax CUDA wheel 体积大、下载未完成，代码路径已用 CPU 跑通。
-
-## 状态
-
-- [x] 统一 Backend 契约 + dummy 后端（自测）
-- [x] MuJoCo CPU 基线（内联 cart-pole，无外部依赖）
-- [x] 精度扫描：dt → RMSE vs 参考解 → Pareto 表
-- [x] CI：装 mujoco，跑 harness + accuracy（无 GPU 也能绿）
-- [ ] MJX（JAX/CUDA）后端
-- [ ] Isaac Lab（PhysX 5）后端
-- [ ] Gazebo（CPU）后端
-- [ ] 拐点分析：env 数 × device 的瓶颈归因
-
-> **数据口径**：README 里的数字只从 `results/*.csv` 生成，不手填；
-> 每次跑都记录硬件、驱动、版本（`--out` 会写时间戳）。
+[MuJoCo 并行调度实验](https://github.com/cccjj55/mujoco-omp-rollout) · [仿真指标来源](https://github.com/cccjj55/sim-claims-ledger)
 
 ## License
 
 MIT
-
-## 相关 / Related
-
-- [sim-claims-ledger](https://github.com/cccjj55/sim-claims-ledger) — published throughput and training-time claims from other projects, with hardware, version and an evidence label. 本文的数字也在那张表里（`MEASURED` 行）。
-- [mujoco-omp-rollout](https://github.com/cccjj55/mujoco-omp-rollout) — isolates the CPU dispatch overhead (`Python loop / threads / Pool / C++ OpenMP`) behind MuJoCo's `212k` ceiling above.

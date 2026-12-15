@@ -20,6 +20,8 @@ jobs:
         run: python bench/harness.py --backend mujoco_cpu --envs 8,32 --steps 100 --repeat 2
       - name: Accuracy sweep (dt vs RMSE)
         run: python bench/accuracy.py --duration 0.5
+      - name: Sampling grid regression
+        run: python -m unittest discover -s tests
       - name: Artifacts are generated
         run: |
           ls -l results/
