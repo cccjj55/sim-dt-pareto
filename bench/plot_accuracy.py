@@ -25,7 +25,7 @@ for a,b,r in zip(x,y,rows):
     c = red if b > 1 else teal
     ax.scatter(a,b, color=c, edgecolor='white', linewidth=2, s=145, zorder=4)
     ax.annotate(f"{1000*float(r['dt']):g} ms  /  {b:.3f} mm", (a,b),
-                xytext=(12 if a < max(x)*.7 else -10, 5 if b>1 else 14), textcoords='offset points',
+                xytext=(12 if a < max(x)*.7 else -10, 5 if b>1 else (26 if a < max(x) and a >= max(x)*.7 else 14)), textcoords='offset points',
                 ha='left' if a < max(x)*.7 else 'right', size=11, weight='bold', color=c)
 ax.set_xlabel(f"Median wall time (ms) over {rows[0]['repeat']} runs", size=11, color=navy)
 ax.set_ylabel("Slider RMSE (mm)", size=11, color=navy)
